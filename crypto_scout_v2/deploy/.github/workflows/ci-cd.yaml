@@ -1,0 +1,65 @@
+name: ci-cd
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      AWS_ROLE_TO_ASSUME: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+      ECR_FRONTEND: ${{ secrets.ECR_FRONTEND }}
+      ECR_BACKEND: ${{ secrets.ECR_BACKEND }}
+      K8S_CLUSTER_NAME: ${{ secrets.K8S_CLUSTER_NAME }}
+      K8S_CLUSTER_REGION: ${{ secrets.K8S_CLUSTER_REGION }}
+      FRONTEND_HOSTNAME: ${{ secrets.FRONTEND_HOSTNAME }}
+      BACKEND_HOSTNAME: ${{ secrets.BACKEND_HOSTNAME }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build & push FRONTEND
+        run: |
+          docker build -t ${ECR_FRONTEND}:${GITHUB_SHA} ./crypto_scout_v2/frontend
+          docker push ${ECR_FRONTEND}:${GITHUB_SHA}
+
+      - name: Build & push BACKEND
+        run: |
+          docker build -t ${ECR_BACKEND}:${GITHUB_SHA} ./crypto_scout_v2/backend
+          docker push ${ECR_BACKEND}:${GITHUB_SHA}
+
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig --name ${K8S_CLUSTER_NAME} --region ${K8S_CLUSTER_REGION}
+
+      - name: Render k8s manifests
+        run: |
+          mkdir -p rendered
+          sed "s#IMAGE_FRONTEND#${ECR_FRONTEND}:${GITHUB_SHA}#g" crypto_scout_v2/deploy/k8s/deployment-frontend.yaml > rendered/deployment-frontend.yaml
+          sed "s#IMAGE_BACKEND#${ECR_BACKEND}:${GITHUB_SHA}#g" crypto_scout_v2/deploy/k8s/deployment-backend.yaml > rendered/deployment-backend.yaml
+          sed "s#app.example.com#${FRONTEND_HOSTNAME}#g; s#api.example.com#${BACKEND_HOSTNAME}#g" crypto_scout_v2/deploy/k8s/ingress.yaml > rendered/ingress.yaml
+          cp crypto_scout_v2/deploy/k8s/namespace.yaml rendered/
+          cp crypto_scout_v2/deploy/k8s/service-frontend.yaml rendered/
+          cp crypto_scout_v2/deploy/k8s/service-backend.yaml rendered/
+
+      - name: Apply manifests
+        run: |
+          kubectl apply -f rendered/namespace.yaml
+          kubectl apply -f rendered/deployment-backend.yaml
+          kubectl apply -f rendered/service-backend.yaml
+          kubectl apply -f rendered/deployment-frontend.yaml
+          kubectl apply -f rendered/service-frontend.yaml
+          kubectl apply -f rendered/ingress.yaml
